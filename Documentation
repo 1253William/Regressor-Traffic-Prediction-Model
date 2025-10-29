@@ -1,0 +1,291 @@
+### Traffic Congestion Prediction Model.
+Goal
+Build a lightweight supervised ML model to predict traffic congestion levels (traffic flow speed), (0–1 or categorical like “Low”, “Medium”, “High”) from historical traffic sensor or city mobility data.
+Then, serve predictions via a FastAPI microservice- ideal for integration into dashboards, car apps, or the ParcSync.ai backend.
+1. Dataset
+Real data options:
+Use live feeds or open data:
+Google Traffic Index (indirectly via APIs)
+
+
+TomTom Traffic Index
+
+
+OpenTraffic (Grab/World Bank Initiative)
+
+
+[City of San Francisco / New York DOT open traffic datasets]
+
+
+For quick prototyping — simulate synthetic dataset in Colab
+Schema:
+Feature
+Type
+Description
+timestamp
+datetime
+Time of reading
+segment_id
+int
+Road segment ID
+day_of_week
+int (0–6)
+Monday–Sunday
+hour_of_day
+int (0–23)
+Hour of day
+is_weekend
+0/1
+Weekend flag
+rain
+0/1
+Rain condition
+temp
+float
+Temperature
+event_flag
+0/1
+Major city event
+avg_speed_last_15min
+float
+Avg vehicle speed last 15 min (km/h)
+traffic_level
+float
+Target: congestion level (0–1) or speed (continuous)
+
+
+Colab: Simulate traffic data
+import pandas as pd, numpy as np
+np.random.seed(42)
+
+# Generate synthetic dataset
+n = 25000
+timestamps = pd.date_range('2024-01-01', periods=n, freq='15min')
+segments = np.random.choice(range(1, 21), n)
+day = [t.weekday() for t in timestamps]
+hour = [t.hour for t in timestamps]
+is_weekend = [1 if d >= 5 else 0 for d in day]
+rain = (np.random.rand(n) < 0.1).astype(int)
+temp = 25 + 8 * np.sin(np.linspace(0, 20, n)) + np.random.randn(n)
+event = ((np.random.rand(n) < 0.05) & (np.array(hour) > 17)).astype(int)
+avg_speed_last_15min = np.random.uniform(20, 80, n)
+
+# Generate target congestion level (0 = free, 1 = jammed)
+traffic_level = np.clip(
+    0.4 + 0.3 * np.sin((np.array(hour)-8)/2.5)
+    + 0.2 * rain
+    + 0.1 * is_weekend
+    + 0.15 * event
+    - 0.005 * avg_speed_last_15min
+    + 0.05 * np.random.randn(n),
+    0, 1
+)
+
+df = pd.DataFrame({
+    "timestamp": timestamps,
+    "segment_id": segments,
+    "day_of_week": day,
+    "hour_of_day": hour,
+    "is_weekend": is_weekend,
+    "rain": rain,
+    "temp": temp,
+    "event_flag": event,
+    "avg_speed_last_15min": avg_speed_last_15min,
+    "traffic_level": traffic_level
+})
+df.head()
+
+2. Notebook Flow (Colab)
+Step 1 – Install and import libraries
+!pip install -q pandas scikit-learn lightgbm joblib matplotlib seaborn
+
+Step 2 – Split Data
+from sklearn.model_selection import train_test_split
+features = ["segment_id","day_of_week","hour_of_day","is_weekend","rain","temp","event_flag","avg_speed_last_15min"]
+X = df[features]
+y = df["traffic_level"]
+
+X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.15, shuffle=False)
+
+Step 3 – Train a simple LightGBM regression model
+import lightgbm as lgb
+model = lgb.LGBMRegressor(
+    n_estimators=300,
+    learning_rate=0.05,
+    max_depth=6,
+    num_leaves=32,
+    random_state=42
+)
+model.fit(X_train, y_train, eval_set=[(X_test, y_test)], eval_metric='rmse', early_stopping_rounds=25, verbose=False)
+
+Step 4 – Evaluate
+from sklearn.metrics import mean_squared_error, r2_score
+preds = model.predict(X_test)
+print("RMSE:", mean_squared_error(y_test, preds, squared=False))
+print("R2:", r2_score(y_test, preds))
+
+Step 5 – Save model
+import joblib, json
+joblib.dump(model, "parcsync_traffic_lgbm.joblib")
+json.dump(features, open("traffic_features.json","w"))
+3. FastAPI Microservice (Traffic Predictor)
+Folder structure
+traffic-ml-service/
+ ├─ app/
+ │   ├─ main.py
+ │   ├─ model.py
+ │   └─ schemas.py
+ ├─ models/
+ │   ├─ parcsync_traffic_lgbm.joblib
+ │   └─ traffic_features.json
+ ├─ requirements.txt
+ └─ Dockerfile
+
+app/model.py
+import joblib, json, pandas as pd, numpy as np
+
+class TrafficModel:
+    def __init__(self, model_path="models/parcsync_traffic_lgbm.joblib", feature_path="models/traffic_features.json"):
+        self.model = joblib.load(model_path)
+        self.features = json.load(open(feature_path))
+    def predict(self, data: dict):
+        df = pd.DataFrame([data])[self.features]
+        yhat = np.clip(self.model.predict(df)[0], 0, 1)
+        return yhat
+
+app/schemas.py
+from pydantic import BaseModel
+
+class PredictRequest(BaseModel):
+    segment_id:int
+    day_of_week:int
+    hour_of_day:int
+    is_weekend:int
+    rain:int
+    temp:float
+    event_flag:int
+    avg_speed_last_15min:float
+
+class PredictResponse(BaseModel):
+    predicted_congestion: float
+    congestion_category: str
+
+app/main.py
+from fastapi import FastAPI
+from .model import TrafficModel
+from .schemas import PredictRequest, PredictResponse
+
+app = FastAPI(title="ParcSync Traffic ML Service")
+model = TrafficModel()
+
+@app.post("/predict", response_model=PredictResponse)
+def predict(req: PredictRequest):
+    congestion = model.predict(req.dict())
+    cat = "Low" if congestion < 0.3 else ("Medium" if congestion < 0.7 else "High")
+    return PredictResponse(predicted_congestion=round(congestion,3), congestion_category=cat)
+
+@app.get("/")
+def root():
+    return {"message":"ParcSync.ai Traffic ML API", "status":"running"}
+
+4. requirements.txt
+fastapi
+uvicorn
+pandas
+numpy
+scikit-learn
+lightgbm
+joblib
+
+5. Dockerfile
+FROM python:3.10-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+EXPOSE 8000
+CMD ["uvicorn","app.main:app","--host","0.0.0.0","--port","8000"]
+
+Run locally
+uvicorn app.main:app --reload --port 8000
+
+Test
+curl -X POST http://127.0.0.1:8000/predict \
+ -H "Content-Type: application/json" \
+ -d '{"segment_id":1,"day_of_week":1,"hour_of_day":8,"is_weekend":0,"rain":1,"temp":24.5,"event_flag":0,"avg_speed_last_15min":35}'
+
+6. Production Notes
+Reproducibility & versioning
+Save both the model artifact and feature schema.
+
+
+Record training date, random seed, and metrics in metadata.
+
+
+Monitoring
+Track predicted congestion distributions.
+
+
+Compare with live feedback (from sensors or user reports).
+
+
+Alert if drift detected (model over/underpredicting systematically).
+
+
+Scaling
+Serve on autoscaling container platform (Render, Fly.io, GCP Run).
+
+
+For heavier loads, move to async inference queue (Celery / Kafka consumer).
+
+
+Security
+Add API keys or JWT-based access.
+
+
+Rate-limit endpoints.
+
+
+Validate numeric ranges in Pydantic schemas.
+
+
+7. Next-Phase Improvements
+Feature
+Description
+Multi-horizon forecast
+Predict congestion 15 min, 30 min, 1 hour ahead
+Spatial graph modeling
+Add nearby road segments’ influence (Graph Neural Networks)
+Weather API integration
+Dynamic rainfall / temperature input
+Real sensor ingestion
+Connect to live city or car telemetry data
+Reinforcement loop
+Adaptive control suggestions (rerouting, signal timing)
+
+
+8. Suggested repository structure
+parcsync-traffic-ml/
+ ├─ notebooks/
+ │   └─ train_traffic_model_colab.ipynb
+ ├─ app/
+ │   ├─ main.py
+ │   ├─ model.py
+ │   └─ schemas.py
+ ├─ models/
+ │   ├─ parcsync_traffic_lgbm.joblib
+ │   └─ traffic_features.json
+ ├─ requirements.txt
+ ├─ Dockerfile
+ └─ README.md
+
+9. Next Steps
+ Build and run notebook in Colab
+ Save model artifacts to /models
+ Build Docker image:
+docker build -t parcsync-traffic-ml .
+docker run -p 8000:8000 parcsync-traffic-ml
+Push repo to GitHub as parcsync-traffic-ml
+ Integrate endpoint into the ParcSync.ai platform (e.g., call from dashboard or mobile app)
+
+
