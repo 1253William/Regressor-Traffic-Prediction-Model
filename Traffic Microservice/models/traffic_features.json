@@ -1,0 +1,8 @@
+[
+  "hour_of_day",
+  "day_of_week",
+  "num_cars",
+  "avg_speed",
+  "weather_condition",
+  "road_capacity"
+]
