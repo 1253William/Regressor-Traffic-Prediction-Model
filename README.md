@@ -5,5 +5,5 @@ This repo hosts a small FastAPI microservice that serves predictions from a traf
 
 ## Quickstart (local)
 1. pip install -r requirements.txt
-2. place `parking_xgb_model.json` in project root
+2. place `traffic_congestion_model.json` in project root
 3. uvicorn app.main:app --reload --port 8000
